@@ -75,10 +75,12 @@ Open **http://localhost:8080**. The first start creates 200,000 simulated orders
 
 | I want to | Command |
 |---|---|
-| Stop, keep the data | `docker compose down` |
-| Stop and delete all data | `docker compose down -v` |
+| Stop, keep the data | `docker compose --profile tools down` |
+| Stop and delete all data | `docker compose --profile tools down -v` |
 | Follow the story in the logs | `docker compose logs -f --no-log-prefix command-api projector query-api` |
 | Check the health of all services | `docker compose ps` |
+
+`--profile tools` also stops the small test database, if you ran the tests.
 
 Settings are optional. Copy `.env.example` to `.env` to change the port, the number of orders or the speed.
 
