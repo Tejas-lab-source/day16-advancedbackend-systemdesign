@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Typecheck the backend
+        run: docker run --rm -v "$PWD/backend:/app" -w /app node:26.15.1-alpine sh -c "npm ci && npx tsc --noEmit"
+      - name: Unit and failure tests on a real PostgreSQL
+        run: docker compose run --build --rm tests
+      - name: Start the whole system (this also typechecks and builds the dashboard)
+        run: docker compose up --build --wait --wait-timeout 240
+        env:
+          SEED_ORDERS: 20000
+      - name: Failure demo, end to end
+        run: docker compose run --rm demo
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --tail 100

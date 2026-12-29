@@ -1,0 +1,140 @@
+name: day16-cqrs
+
+# Settings shared by the four backend services.
+x-backend: &backend
+  build: ./backend
+  image: day16-cqrs-backend
+  init: true
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 10s
+
+# Both databases get the same settings, so the speed comparison is fair.
+x-postgres: &postgres
+  image: postgres:18.7-alpine
+  restart: unless-stopped
+  shm_size: 256mb # room for PostgreSQL's parallel queries
+  healthcheck:
+    # -h makes it wait for the real server, not the temporary one used while the schema is created.
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "store"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+services:
+  write-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: store
+      POSTGRES_PASSWORD: ${WRITE_DB_PASSWORD:-local_dev_only}
+    volumes:
+      - write-data:/var/lib/postgresql
+      - ./backend/sql/write-schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+
+  read-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: store
+      POSTGRES_PASSWORD: ${READ_DB_PASSWORD:-local_dev_only}
+    volumes:
+      - read-data:/var/lib/postgresql
+      - ./backend/sql/read-schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+
+  command-api: # changes orders, knows only the write database
+    <<: *backend
+    command: ["node", "src/command/main.ts"]
+    environment:
+      WRITE_DB_URL: &write-url postgres://postgres:${WRITE_DB_PASSWORD:-local_dev_only}@write-db:5432/store
+    depends_on:
+      write-db: { condition: service_healthy }
+
+  query-api: # answers questions, knows only the read database
+    <<: *backend
+    command: ["node", "src/query/main.ts"]
+    environment:
+      READ_DB_URL: &read-url postgres://postgres:${READ_DB_PASSWORD:-local_dev_only}@read-db:5432/store
+    depends_on:
+      read-db: { condition: service_healthy }
+
+  projector: # moves events from the outbox to the read model
+    <<: *backend
+    command: ["node", "src/projector/main.ts"]
+    environment:
+      WRITE_DB_URL: *write-url
+      READ_DB_URL: *read-url
+    depends_on:
+      write-db: { condition: service_healthy }
+      read-db: { condition: service_healthy }
+
+  loadgen: # simulated history and simulated customers
+    <<: *backend
+    command: ["node", "src/loadgen/main.ts"]
+    environment:
+      WRITE_DB_URL: *write-url
+      COMMAND_API_URL: http://command-api:3000
+      SEED_ORDERS: ${SEED_ORDERS:-200000}
+      ORDERS_PER_SECOND: ${ORDERS_PER_SECOND:-40}
+    depends_on:
+      command-api: { condition: service_healthy }
+    healthcheck: # healthy only after the simulated history is created
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 180s
+
+  web: # the dashboard, and one address for all APIs
+    build: ./frontend
+    image: day16-cqrs-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    depends_on:
+      command-api: { condition: service_healthy }
+      query-api: { condition: service_healthy }
+      projector: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- Tools. They start only when you ask: docker compose run --rm tests | demo | bench ----
+  tests:
+    build: ./backend
+    image: day16-cqrs-backend
+    profiles: [tools]
+    command: ["npm", "test"]
+    environment:
+      TEST_DB_URL: postgres://postgres:local_dev_only@test-db:5432/postgres
+    depends_on:
+      test-db: { condition: service_healthy }
+
+  test-db: # separate and in memory, so tests never touch the demo data
+    <<: *postgres
+    profiles: [tools]
+    environment:
+      POSTGRES_DB: store
+      POSTGRES_PASSWORD: local_dev_only
+    tmpfs: /var/lib/postgresql
+
+  demo:
+    image: day16-cqrs-backend
+    profiles: [tools]
+    command: ["node", "scripts/demo.ts"]
+    environment: &tool-env
+      BASE_URL: http://web
+
+  bench:
+    image: day16-cqrs-backend
+    profiles: [tools]
+    command: ["node", "scripts/bench.ts"]
+    environment: *tool-env
+
+volumes:
+  write-data:
+  read-data:
